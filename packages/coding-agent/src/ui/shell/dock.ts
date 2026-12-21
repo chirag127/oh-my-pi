@@ -43,8 +43,6 @@ export type DockSlot =
 	| "attachments"
 	| "editorGap"
 	| "widgetsAbove"
-	/** The live call's controls, without replacing the composer. */
-	| "live"
 	/** The tool-approval prompt: no dock position of its own, the composer's column leads with it. */
 	| "approval"
 	/** The composer: editor, its chrome and the status line. */
@@ -76,7 +74,6 @@ export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"jobs",
 	"editorGap",
 	"widgetsAbove",
-	"live",
 	"composer",
 	"widgetsBelow",
 ];
@@ -96,7 +93,6 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 	"status",
 	"jobs",
 	"tray",
-	"live",
 	"composer",
 	"widgetsBelow",
 ];

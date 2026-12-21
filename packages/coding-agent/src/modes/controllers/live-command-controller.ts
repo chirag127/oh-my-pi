@@ -1,10 +1,10 @@
-import { batch, type UiNode } from "@oh-my-pi/pi-tui";
+import { batch } from "@oh-my-pi/pi-tui";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { LiveSessionController, type LiveSessionControllerOptions, type LiveTranscript } from "../../live/controller";
 import { spokenAssistantMessage } from "../../session/transcript/transcript-render-helpers";
 import { vocalizer } from "../../tts/vocalizer";
 import type { AssistantView, InteractiveModeContext } from "../types";
-import { type OverlayHandle, within } from "../../ui/shell";
+import type { OverlayHandle } from "../../ui/shell";
 import { createLiveCallModel, type LiveCallModel, LiveVisualizer } from "../../ui/apps/live-visualizer";
 import { SpokenTurnBlock } from "../../ui/transcript/messages/frame";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
@@ -52,7 +52,7 @@ function notifyRemote(callback: () => void): void {
 	}
 }
 
-/** Owns the docked visualizer and realtime session lifecycle for `/live`. */
+/** Owns the composer-replacing visualizer and realtime session lifecycle for `/live`. */
 export class LiveCommandController {
 	readonly #ctx: InteractiveModeContext;
 	readonly #createSession: LiveSessionFactory | undefined;
@@ -60,9 +60,8 @@ export class LiveCommandController {
 	#session: LiveSessionController | undefined;
 	#settling: Promise<void> | undefined;
 	#visualizer: LiveCallModel | undefined;
-	#visualizerNode: UiNode | undefined;
-	#removeFocusKey: (() => void) | undefined;
-	#devicePickerHandle: OverlayHandle | undefined;
+	/** The visualizer in the composer's place; closing it brings the composer back. */
+	#visualizerHandle: OverlayHandle | undefined;
 	#animationInterval: NodeJS.Timeout | undefined;
 	#resumeVocalizer: (() => void) | undefined;
 	#assistantTranscript: AssistantView | undefined;
@@ -275,28 +274,17 @@ export class LiveCommandController {
 	#mountVisualizer(visualizer: LiveCallModel): void {
 		this.#visualizer = visualizer;
 		const stopKeys = this.#ctx.keybindings.keysFor("app.live.toggle").map(canonicalKeyId);
-		const { shell, composer } = this.#ctx;
-		shell.dock.slot("live").set(() => {
-			const node = LiveVisualizer({
+		this.#visualizerHandle = this.#ctx.showEditorAreaDialog(() =>
+			LiveVisualizer({
 				model: visualizer,
 				onStop: () => {
 					void this.stop().catch(cause => this.#ctx.showError(toError(cause).message));
 				},
 				onToggleMute: () => this.#session?.toggleMute(),
 				onPickDevice: kind => this.#showDevicePicker(kind),
-				onFocus: () => shell.focus(node),
-				onReturn: () => shell.focus(null),
-				focused: () => shell.focused() === node,
 				stopKeys,
-			}) as UiNode;
-			this.#visualizerNode = node;
-			return node;
-		});
-		this.#removeFocusKey = composer.addKeyHandler(key => {
-			if (key.kind === "release" || key.id !== "f6") return false;
-			shell.focus(this.#visualizerNode!);
-			return true;
-		});
+			}),
+		);
 		this.#resumeVocalizer = vocalizer.suspend();
 		let frame = 0;
 		this.#animationInterval = setInterval(() => {
@@ -315,7 +303,6 @@ export class LiveCommandController {
 		}
 		const remote = remoteAudioEndpoints.state();
 		const { items, current } = liveDevicePickerItems(kind, listHostAudioDevices(), remote, route);
-		this.#devicePickerHandle?.close();
 		const handle = this.#ctx.shell.overlays.show(
 			() => {
 				const picker = LiveDevicePicker({
@@ -332,7 +319,6 @@ export class LiveCommandController {
 			},
 			{ focus: root => firstOfKind(root, "picker") },
 		);
-		this.#devicePickerHandle = handle;
 	}
 
 	#pickDevice(session: LiveSessionController, kind: LiveDeviceKind, id: string): void {
@@ -402,16 +388,8 @@ export class LiveCommandController {
 		this.#resumeVocalizer?.();
 		this.#resumeVocalizer = undefined;
 		this.#visualizer = undefined;
-		this.#removeFocusKey?.();
-		this.#removeFocusKey = undefined;
-		this.#devicePickerHandle?.close();
-		this.#devicePickerHandle = undefined;
-		const node = this.#visualizerNode;
-		this.#visualizerNode = undefined;
-		if (node) {
-			const focused = this.#ctx.shell.focused();
-			if (focused && (focused === node || within(focused, node))) this.#ctx.shell.focus(null);
-			this.#ctx.shell.dismissDock("live");
-		}
+		const handle = this.#visualizerHandle;
+		this.#visualizerHandle = undefined;
+		handle?.close();
 	}
 }

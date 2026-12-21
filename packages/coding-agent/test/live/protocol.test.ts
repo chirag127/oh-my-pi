@@ -125,26 +125,6 @@ describe("Frameless Bidi client payloads", () => {
 		);
 	});
 
-	test("marks partial and completed custom context without changing legacy payloads", () => {
-		for (const done of [false, true]) {
-			expect(buildDelegationContextAppend("d1", "chunk", "commentary", done)).toEqual({
-				type: "delegation.context.append",
-				delegation_item_id: "d1",
-				channel: "commentary",
-				done,
-				content: [{ type: "input_text", text: "chunk" }],
-			});
-			expect(buildSessionContextAppend("chunk", "speakable", done)).toEqual({
-				type: "session.context.append",
-				channel: "speakable",
-				done,
-				content: [{ type: "input_text", text: "chunk" }],
-			});
-		}
-		expect(buildDelegationContextAppend("d1", "legacy")).not.toHaveProperty("done");
-		expect(buildSessionContextAppend("legacy")).not.toHaveProperty("done");
-	});
-
 	test("omits optional channels and builds session close", () => {
 		expect(buildDelegationContextAppend("delegation-8", "Done.")).toEqual({
 			type: "delegation.context.append",

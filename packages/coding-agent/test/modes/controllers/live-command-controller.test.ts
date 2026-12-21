@@ -5,29 +5,21 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionLiveStartOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
-import * as liveDevices from "@oh-my-pi/pi-coding-agent/live/devices";
-import type { LiveRoute } from "@oh-my-pi/pi-coding-agent/live/routes";
-import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-import { Composer } from "../../../src/ui/composer/composer";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { type JSXNode, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
 
-/** Fake InteractiveModeContext on a real shell with a draft in its normal composer. */
+/** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
 function createContext(settings: Record<string, unknown> = {}) {
 	const shell = new Shell();
-	const composer = new Composer({ text: "keep my draft" });
-	shell.dock.slot("composer").set(() => composer.node);
-	shell.setHome(composer.field);
 	const dialogs: OverlayHandle[] = [];
 	const ctx = {
 		shell,
-		composer,
 		settings: Settings.isolated({ "live.voice": "vale", ...settings }),
 		keybindings: { keysFor: vi.fn(() => ["ctrl+l"]) },
 		session: {},
@@ -48,7 +40,6 @@ interface StubBehavior {
 	start?: (options: LiveSessionControllerOptions) => Promise<void>;
 	stop?: (options: LiveSessionControllerOptions) => Promise<void>;
 	sdpAnswer?: string;
-	route?: LiveRoute;
 }
 
 /** A controller whose sessions are real `LiveSessionController`s with stubbed start/stop. */
@@ -61,7 +52,6 @@ function stubbed(ctx: InteractiveModeContext, behave: (index: number) => StubBeh
 		vi.spyOn(session, "start").mockImplementation(async () => behavior.start?.(options));
 		vi.spyOn(session, "stop").mockImplementation(async () => behavior.stop?.(options));
 		if (behavior.sdpAnswer) Object.defineProperty(session, "sdpAnswer", { value: behavior.sdpAnswer });
-		if (behavior.route) Object.defineProperty(session, "route", { value: behavior.route });
 		return session;
 	});
 	return { controller, created };
@@ -77,98 +67,24 @@ afterEach(() => {
 });
 
 describe("LiveCommandController", () => {
-	it("keeps the normal composer and draft focused when a live call starts", async () => {
-		const { ctx, shell } = createContext();
-		const { controller } = stubbed(ctx);
-		try {
-			await controller.handleCommand();
-			expect(shell.focused()).toBe(ctx.composer.field);
-			expect(ctx.composer.text()).toBe("keep my draft");
-			expect(shell.overlays.open()).toBe(false);
-		} finally {
-			await controller.stop();
-		}
-	});
-
-	it.each(["ctrl+l", "escape", "ctrl+c"])("ends the call with %s only after focusing its controls", async key => {
-		const { ctx, shell } = createContext();
+	it("forwards the selected voice and stops the session from the focused visualizer's live-toggle chord", async () => {
+		const { ctx, shell, dialogs } = createContext();
 		const stop = vi.fn(async () => {});
 		const { controller, created } = stubbed(ctx, () => ({ stop }));
-		try {
-			await controller.handleCommand();
-			expect(created[0]?.voice).toBe("vale");
-			expect(controller.active).toBe(true);
-			const [visualizer] = resolveChildren(shell.dock.slot("live").view)();
-			expect(ctx.composer.field.handlers.onKey?.(keyEvent("f6"))).toBe(true);
-			expect(shell.focused()).toBe(visualizer!);
-			expect(visualizer!.handlers.onKey?.(keyEvent(key))).toBe(true);
-			await drainUntil(() => !controller.active);
-			expect(stop).toHaveBeenCalled();
-			expect(controller.active).toBe(false);
-			expect(shell.dock.slot("live").occupied()).toBe(false);
-			expect(shell.focused()).toBe(ctx.composer.field);
-			expect(ctx.composer.text()).toBe("keep my draft");
-		} finally {
-			await controller.stop();
-		}
-	});
-
-	it("closes the call's device picker and releases its resources on disposal", async () => {
-		const { ctx, shell } = createContext({ "live.sleepPrevention": "display" });
-		vi.spyOn(liveDevices, "listHostAudioDevices").mockReturnValue({ inputs: [], outputs: [] });
-		const resume = vi.fn();
-		vi.spyOn(vocalizer, "suspend").mockReturnValue(resume);
-		const release = vi.fn();
-		vi.spyOn(PowerAssertion, "start").mockReturnValue({ stop: release } as never);
-		const { controller } = stubbed(ctx, () => ({ route: { kind: "host" } }));
 		await controller.handleCommand();
-		const [card] = resolveChildren(shell.dock.slot("live").view)();
-		ctx.composer.field.handlers.onKey?.(keyEvent("f6"));
-		card!.handlers.onKey?.(keyEvent("i"));
-		const picker = shell.overlays.top()!;
-		expect(picker).toBeDefined();
-		picker.close();
-		expect(shell.focused()).toBe(card!);
-		card!.handlers.onKey?.(keyEvent("o"));
-		const speaker = shell.overlays.top()!;
-		controller.dispose();
-		controller.dispose();
-		expect(speaker.closed).toBe(true);
-		expect(shell.overlays.open()).toBe(false);
-		expect(shell.focused()).toBe(ctx.composer.field);
-		expect(shell.dock.slot("live").occupied()).toBe(false);
-		expect(ctx.composer.text()).toBe("keep my draft");
-		expect(resume).toHaveBeenCalledTimes(1);
-		expect(release).toHaveBeenCalledTimes(1);
-		expect(ctx.composer.field.handlers.onKey?.(keyEvent("f6"))).not.toBe(true);
-	});
-
-	it("leaves an unrelated overlay focused and restores the composer after the call ends beneath it", async () => {
-		const { ctx, shell } = createContext();
-		const { controller, created } = stubbed(ctx);
-		await controller.handleCommand();
-		ctx.composer.field.handlers.onKey?.(keyEvent("f6"));
-		const overlay = shell.overlays.show(() => new Composer().node);
-		created[0]!.callbacks.onTerminal();
-		expect(shell.focused()).toBe(overlay.node);
-		expect(shell.dock.slot("live").occupied()).toBe(false);
-		overlay.close();
-		expect(shell.focused()).toBe(ctx.composer.field);
-		expect(ctx.composer.text()).toBe("keep my draft");
-		await controller.stop();
-	});
-
-	it("ignores a retired session's terminal callback after a new call starts", async () => {
-		const { ctx, shell } = createContext();
-		const { controller, created } = stubbed(ctx);
-		await controller.handleCommand();
-		await controller.stop();
-		await controller.handleCommand();
-		created[0]!.callbacks.onTerminal(new Error("retired connection"));
+		expect(created[0]?.voice).toBe("vale");
 		expect(controller.active).toBe(true);
-		expect(shell.dock.slot("live").occupied()).toBe(true);
-		expect(ctx.showError).not.toHaveBeenCalled();
-		await controller.stop();
+
+		// The visualizer takes the composer's place and focus; Ctrl+L must end the call from there.
+		const visualizer = dialogs[0]!;
+		expect(shell.focused()).toBe(visualizer.node);
+		expect(visualizer.node.handlers.onKey?.(keyEvent("ctrl+l"))).toBe(true);
+		await drainUntil(() => visualizer.closed);
+		expect(stop).toHaveBeenCalled();
+		expect(visualizer.closed).toBe(true);
+		// `active` clears once #finish's fire-and-forget settling promise does.
+		await drainUntil(() => !controller.active);
+		expect(controller.active).toBe(false);
 	});
 
 	it("gives an extension session its SDP answer, its events, and one end when `/live` stops it", async () => {
@@ -326,16 +242,14 @@ describe("LiveCommandController", () => {
 		expect(controller.active).toBe(false);
 	});
 
-	it("surfaces a session factory failure without losing the composer draft", async () => {
-		const { ctx, shell } = createContext();
+	it("surfaces a session factory failure from `/live` and puts the composer back", async () => {
+		const { ctx, shell, dialogs } = createContext();
 		const controller = new LiveCommandController(ctx, () => {
 			throw new Error("factory broke");
 		});
 		await expect(controller.handleCommand()).rejects.toThrow("factory broke");
-		expect(shell.dock.slot("live").occupied()).toBe(false);
+		expect(dialogs.every(dialog => dialog.closed)).toBe(true);
 		expect(shell.overlays.open()).toBe(false);
-		expect(shell.focused()).toBe(ctx.composer.field);
-		expect(ctx.composer.text()).toBe("keep my draft");
 		expect(controller.active).toBe(false);
 	});
 });

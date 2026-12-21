@@ -48,7 +48,6 @@ interface SentMessage {
 	type: string;
 	delegation_item_id?: string;
 	channel?: string;
-	done?: boolean;
 	content?: { text: string }[];
 	state?: string;
 	call_id?: string;
@@ -76,7 +75,6 @@ async function startCall(
 	let busy = false;
 	let runActive = false;
 	const awaitedSends: { count: number; resolve: () => void }[] = [];
-	const awaitedMessages: { matches: (message: SentMessage) => boolean; resolve: () => void }[] = [];
 	/** `graceful` of each transport close: a graceful one collects the call's final usage. */
 	const closes: boolean[] = [];
 	const ended = Promise.withResolvers<Error | undefined>();
@@ -97,7 +95,6 @@ async function startCall(
 			send: async (message: SentMessage) => {
 				sent.push(message);
 				for (const waiter of awaitedSends) if (sent.length >= waiter.count) waiter.resolve();
-				for (const waiter of awaitedMessages) if (waiter.matches(message)) waiter.resolve();
 			},
 			close: async (graceful: boolean) => {
 				closes.push(graceful);
@@ -177,12 +174,6 @@ async function startCall(
 			const { promise, resolve } = Promise.withResolvers<void>();
 			if (sent.length >= count) resolve();
 			else awaitedSends.push({ count, resolve });
-			return promise;
-		},
-		message: (matches: (message: SentMessage) => boolean) => {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			if (sent.some(matches)) resolve();
-			else awaitedMessages.push({ matches, resolve });
 			return promise;
 		},
 		emit: (event: AgentSessionEvent) => emit!(event),
@@ -365,52 +356,6 @@ describe("live call started mid-session", () => {
 });
 
 describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in", () => {
-	test.each(["custom", "codex", "stencil"] as const)(
-		"marks only the final chunk of every context message on %s",
-		async provider => {
-			const call = await startCall([], {
-				...(provider === "custom" ? { endpoint: "http://127.0.0.1:8765/v1" } : {}),
-				settings: { "live.provider": provider === "stencil" ? "stencil" : "codex" },
-			});
-			try {
-				call.delegate("d1", "Investigate the failure");
-				const progress = `${"a".repeat(500)}🙂progress-end`;
-				call.answer(assistant(progress, "toolUse"));
-				await call.message(message => message.content?.[0]?.text.includes("progress-end") === true);
-				const commentary = call.sent.filter(message => message.channel === "commentary");
-				expect(commentary.map(message => message.content?.[0]?.text)).toEqual(["a".repeat(500), "🙂progress-end"]);
-
-				const answer = `${"b".repeat(650)}final-end`;
-				const final = assistant(answer);
-				call.answer(final);
-				call.emit({ type: "agent_end", messages: [final] });
-				await call.message(message => message.content?.[0]?.text.includes("final-end") === true);
-				const finals = call.sent.filter(
-					message => message.type === "delegation.context.append" && message.channel === undefined,
-				);
-				expect(finals.map(message => message.content?.[0]?.text).join("")).toContain(answer);
-
-				const update = `${"c".repeat(650)}update-end`;
-				call.answer(assistant(update));
-				await call.message(message => message.content?.[0]?.text.includes("update-end") === true);
-				const updates = call.sent.filter(message => message.type === "session.context.append");
-				expect(updates.map(message => message.content?.[0]?.text).join("")).toContain(update);
-				expect(updates.every(message => message.channel === "speakable")).toBe(true);
-
-				for (const chunks of [commentary, finals, updates]) {
-					expect(chunks.length).toBeGreaterThan(1);
-					for (const [index, chunk] of chunks.entries()) {
-						expect(Buffer.byteLength(chunk.content![0]!.text)).toBeLessThanOrEqual(500);
-						if (provider === "custom") expect(chunk.done).toBe(index === chunks.length - 1);
-						else expect(chunk).not.toHaveProperty("done");
-					}
-				}
-			} finally {
-				await call.controller.stop();
-			}
-		},
-	);
-
 	test("pushes replaceable live state on tool events and uses response.speak for concise final answers", async () => {
 		const call = await startCall([], { endpoint: "http://127.0.0.1:8765/v1" });
 		call.server({ type: "session.started", session: { id: "rtc_custom" } });

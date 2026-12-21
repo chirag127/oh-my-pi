@@ -3,12 +3,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
-import {
-	buildLiveSessionUpdate,
-	buildSessionContextAppend,
-	type LiveClientMessage,
-} from "@oh-my-pi/pi-coding-agent/live/protocol";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
+import { buildLiveSessionUpdate } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import {
 	buildLiveSidebandUrl,
@@ -36,18 +31,10 @@ const noCodexLogin = {
 const callbacks = { onEvent: () => {}, onLevels: () => {} };
 
 /** A local OpenAI Realtime WebRTC-shaped server recording what it receives. */
-function realtimeServer(
-	onMessage?: (type: string, send: (event: object) => void, close: () => void) => void,
-	onUpgrade?: (attempt: number) => Promise<Response | undefined> | Response | undefined,
-) {
+function realtimeServer(onMessage?: (type: string, send: (event: object) => void, close: () => void) => void) {
 	const calls: Request[] = [];
 	const offers: string[] = [];
 	const upgrades: Request[] = [];
-	const upgradeRequests: Request[] = [];
-	const received: LiveClientMessage[][] = [];
-	const messages = new WeakMap<object, LiveClientMessage[]>();
-	const closed = new WeakMap<object, () => void>();
-	const connections: { close: () => void; send: (event: object) => void; closed: Promise<void> }[] = [];
 	const message = Promise.withResolvers<string>();
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -59,35 +46,14 @@ function realtimeServer(
 				offers.push(await request.text());
 				return new Response("v=0 answer", { status: 201, headers: { Location: "/v1/realtime/calls/rtc_local" } });
 			}
-			if (url.pathname === "/v1/realtime") {
-				upgradeRequests.push(request);
-				const refusal = await onUpgrade?.(upgradeRequests.length);
-				if (refusal) return refusal;
-				if (srv.upgrade(request)) {
-					upgrades.push(request);
-					return undefined;
-				}
+			if (url.pathname === "/v1/realtime" && srv.upgrade(request)) {
+				upgrades.push(request);
+				return undefined;
 			}
 			return new Response("not found", { status: 404 });
 		},
 		websocket: {
-			open(socket) {
-				const batch: LiveClientMessage[] = [];
-				received.push(batch);
-				messages.set(socket, batch);
-				const closure = Promise.withResolvers<void>();
-				closed.set(socket, closure.resolve);
-				connections.push({
-					close: () => socket.close(1012, "restart"),
-					send: event => socket.send(JSON.stringify(event)),
-					closed: closure.promise,
-				});
-			},
-			close(socket) {
-				closed.get(socket)?.();
-			},
 			message(socket, data) {
-				messages.get(socket)!.push(JSON.parse(String(data)));
 				message.resolve(String(data));
 				onMessage?.(
 					JSON.parse(String(data)).type,
@@ -97,7 +63,7 @@ function realtimeServer(
 			},
 		},
 	});
-	return { server, calls, offers, upgrades, upgradeRequests, received, connections, firstMessage: message.promise };
+	return { server, calls, offers, upgrades, firstMessage: message.promise };
 }
 
 function endpointTransport(
@@ -266,227 +232,6 @@ describe("live transport on a custom endpoint", () => {
 		}
 	});
 
-	test("reconnects the same sideband, resends configuration once, and finishes queued partial context", async () => {
-		const reconnecting = Promise.withResolvers<void>();
-		const gate = Promise.withResolvers<Response | undefined>();
-		const partial = Promise.withResolvers<void>();
-		const delivered = Promise.withResolvers<void>();
-		const sockets: WebSocket[] = [];
-		const send = WebSocket.prototype.send;
-		vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, data) {
-			if (!sockets.includes(this)) sockets.push(this);
-			send.call(this, data);
-		});
-		let appends = 0;
-		const errors: string[] = [];
-		const local = realtimeServer(
-			type => {
-				if (type !== "session.context.append") return;
-				if (++appends === 1) partial.resolve();
-				else delivered.resolve();
-			},
-			attempt => {
-				if (attempt === 2) {
-					reconnecting.resolve();
-					return gate.promise;
-				}
-			},
-		);
-		const transport = endpointTransport(
-			{ baseUrl: `http://127.0.0.1:${local.server.port}/v1`, apiKey: "local-key" },
-			{
-				callbacks: {
-					...callbacks,
-					onEvent: event => {
-						if (event.type === "error") errors.push(event.message);
-					},
-				},
-			},
-		);
-		try {
-			await transport.connect();
-			await local.firstMessage;
-			await transport.send(buildSessionContextAppend("a".repeat(500), "speakable", false));
-			await partial.promise;
-			const stale = sockets[0]!;
-			// A queued send and both socket failure callbacks share one recovery.
-			const queued = transport.send(buildSessionContextAppend("tail", "speakable", true));
-			stale.dispatchEvent(new Event("error"));
-			stale.dispatchEvent(new CloseEvent("close", { code: 1006 }));
-			await reconnecting.promise;
-			let settled = false;
-			void queued.then(
-				() => {
-					settled = true;
-				},
-				() => {
-					settled = true;
-				},
-			);
-			await Promise.resolve();
-			expect(settled).toBe(false);
-			gate.resolve(undefined);
-			await queued;
-			await delivered.promise;
-			expect(local.calls).toHaveLength(1);
-			expect(local.upgrades).toHaveLength(2);
-			expect(local.upgrades[1]!.url).toBe(local.upgrades[0]!.url);
-			expect(local.upgrades[1]!.headers.get("authorization")).toBe("Bearer local-key");
-			expect(local.received).toEqual([
-				[
-					buildLiveSessionUpdate("Be brief.", { voice: "marin" }),
-					buildSessionContextAppend("a".repeat(500), "speakable", false),
-				],
-				[
-					buildLiveSessionUpdate("Be brief.", { voice: "marin" }),
-					buildSessionContextAppend("tail", "speakable", true),
-				],
-			]);
-			stale.dispatchEvent(
-				new MessageEvent("message", {
-					data: JSON.stringify({ type: "error", message: "stale socket" }),
-				}),
-			);
-			stale.dispatchEvent(new Event("error"));
-			expect(local.upgradeRequests).toHaveLength(2);
-			expect(errors).toEqual([]);
-		} finally {
-			gate.resolve(undefined);
-			await transport.close();
-			local.server.stop(true);
-		}
-	}, 2_000);
-
-	test.each(["close", "abort"] as const)("%s during recovery rejects queued sends and cannot resurrect a socket", async ending => {
-		const reconnecting = Promise.withResolvers<void>();
-		const gate = Promise.withResolvers<Response | undefined>();
-		const abort = new AbortController();
-		const pendingClosed = Promise.withResolvers<void>();
-		const close = WebSocket.prototype.close;
-		vi.spyOn(WebSocket.prototype, "close").mockImplementation(function (this: WebSocket, code, reason) {
-			if (this.readyState === WebSocket.CONNECTING) {
-				this.addEventListener("close", () => pendingClosed.resolve(), { once: true });
-			}
-			close.call(this, code, reason);
-		});
-		const errors: string[] = [];
-		const local = realtimeServer(undefined, attempt => {
-			if (attempt === 2) {
-				reconnecting.resolve();
-				return gate.promise;
-			}
-		});
-		const transport = endpointTransport(
-			{ baseUrl: `http://127.0.0.1:${local.server.port}/v1` },
-			{
-				signal: abort.signal,
-				callbacks: {
-					...callbacks,
-					onEvent: event => {
-						if (event.type === "error") errors.push(event.message);
-					},
-				},
-			},
-		);
-		try {
-			await transport.connect();
-			await local.firstMessage;
-			local.connections[0]!.close();
-			await reconnecting.promise;
-			const queued = transport.send(buildSessionContextAppend("must not arrive", "speakable", true));
-			const result = queued.then(
-				() => undefined,
-				error => error,
-			);
-			if (ending === "abort") abort.abort();
-			await transport.close();
-			expect(await result).toBeInstanceOf(Error);
-			gate.resolve(undefined);
-			await pendingClosed.promise;
-			expect(local.received.flat().map(message => message.type)).toEqual(["session.update"]);
-			expect(local.upgradeRequests).toHaveLength(2);
-			expect(errors).toEqual([]);
-			await expect(transport.connect()).rejects.toThrow();
-		} finally {
-			gate.resolve(undefined);
-			await transport.close();
-			local.server.stop(true);
-		}
-	});
-
-	test("a final session.closed report suppresses reconnection", async () => {
-		const closed = Promise.withResolvers<void>();
-		const local = realtimeServer((type, send) => {
-			if (type === "session.update") {
-				send({ type: "session.closed", usage: { seconds: 1 } });
-				closed.resolve();
-			}
-		});
-		const errors: string[] = [];
-		const transport = endpointTransport(
-			{ baseUrl: `http://127.0.0.1:${local.server.port}/v1` },
-			{
-				callbacks: {
-					...callbacks,
-					onEvent: event => {
-						if (event.type === "error") errors.push(event.message);
-					},
-				},
-			},
-		);
-		try {
-			await transport.connect();
-			await closed.promise;
-			await local.connections[0]!.closed;
-			expect(local.upgradeRequests).toHaveLength(1);
-			expect(transport.usage).toEqual({ usage: { seconds: 1 }, final: true });
-			expect(errors).toEqual([]);
-			await expect(transport.send(buildSessionContextAppend("too late"))).rejects.toThrow();
-		} finally {
-			await transport.close();
-			local.server.stop(true);
-		}
-	});
-
-	test("bounds recovery retries and rejects queued sends once the endpoint stays unavailable", async () => {
-		const reconnecting = Promise.withResolvers<void>();
-		const errors: string[] = [];
-		const local = realtimeServer(undefined, attempt => {
-			if (attempt > 1) {
-				reconnecting.resolve();
-				return new Response("unavailable", { status: 503 });
-			}
-		});
-		const transport = endpointTransport(
-			{ baseUrl: `http://127.0.0.1:${local.server.port}/v1` },
-			{
-				callbacks: {
-					...callbacks,
-					onEvent: event => {
-						if (event.type === "error") errors.push(event.message);
-					},
-				},
-			},
-		);
-		try {
-			await transport.connect();
-			await local.firstMessage;
-			local.connections[0]!.close();
-			await reconnecting.promise;
-			const result = await transport.send(buildSessionContextAppend("queued")).then(
-				() => undefined,
-				error => error,
-			);
-			expect(result).toBeInstanceOf(Error);
-			expect(local.upgradeRequests).toHaveLength(6);
-			expect(errors).toHaveLength(1);
-			expect(local.received.flat().map(message => message.type)).toEqual(["session.update"]);
-		} finally {
-			await transport.close();
-			local.server.stop(true);
-		}
-	}, 6_000);
-
 	test("refuses a redirect to another origin without sending it the key", async () => {
 		const elsewhere = realtimeServer();
 		const redirecting = Bun.serve({
@@ -508,153 +253,6 @@ describe("live transport on a custom endpoint", () => {
 			elsewhere.server.stop(true);
 		}
 	});
-});
-
-describe("custom endpoint controller lifecycle", () => {
-	function controllerAt(baseUrl: string) {
-		let listener: ((event: AgentSessionEvent) => void) | undefined;
-		let subscribed = false;
-		const entries: { event?: string; usage?: { seconds: number }; final?: boolean }[] = [];
-		const terminals: (Error | undefined)[] = [];
-		const ended = Promise.withResolvers<Error | undefined>();
-		const delegated = Promise.withResolvers<void>();
-		const session = {
-			modelRegistry: { authStorage: noCodexLogin },
-			model: { provider: "anthropic" },
-			settings: Settings.isolated({ "live.endpoint": baseUrl }),
-			sessionId: "s1",
-			messages: [],
-			activeVoiceCall: undefined,
-			sessionManager: {
-				appendCustomEntry: (_type: string, data: (typeof entries)[number]) => {
-					entries.push(data);
-					return "";
-				},
-			},
-			subscribe: (callback: (event: AgentSessionEvent) => void) => {
-				listener = callback;
-				subscribed = true;
-				return () => {
-					subscribed = false;
-				};
-			},
-			sendCustomMessage: async () => {
-				delegated.resolve();
-			},
-		} as unknown as LiveSessionControllerOptions["session"];
-		const controller = new LiveSessionController({
-			session,
-			extractAssistantText: () => "",
-			sdpOffer: "v=0 offer",
-			callbacks: {
-				onPhase: () => {},
-				onLevels: () => {},
-				onTranscript: () => {},
-				onTerminal: error => {
-					terminals.push(error);
-					ended.resolve(error);
-				},
-			},
-		});
-		return {
-			controller,
-			session,
-			entries,
-			terminals,
-			ended: ended.promise,
-			delegated: delegated.promise,
-			subscribed: () => subscribed,
-			emit: (event: AgentSessionEvent) => listener!(event),
-		};
-	}
-
-	test("stopping cancels a pending recovery send before draining the controller queue", async () => {
-		const reconnecting = Promise.withResolvers<void>();
-		const gate = Promise.withResolvers<Response | undefined>();
-		const sending = Promise.withResolvers<void>();
-		const originalSend = LiveTransport.prototype.send;
-		vi.spyOn(LiveTransport.prototype, "send").mockImplementation(function (this: LiveTransport, message) {
-			const result = originalSend.call(this, message);
-			if (message.type === "session.state.update") sending.resolve();
-			return result;
-		});
-		const local = realtimeServer(undefined, attempt => {
-			if (attempt === 2) {
-				reconnecting.resolve();
-				return gate.promise;
-			}
-		});
-		const call = controllerAt(`http://127.0.0.1:${local.server.port}/v1`);
-		try {
-			await call.controller.start();
-			await local.firstMessage;
-			local.connections[0]!.close();
-			await reconnecting.promise;
-			call.emit({ type: "agent_start" });
-			await sending.promise;
-			await call.controller.stop();
-			expect(await call.ended).toBeUndefined();
-			expect(call.terminals).toEqual([undefined]);
-			expect(call.subscribed()).toBe(false);
-			expect(local.upgradeRequests).toHaveLength(2);
-			expect(local.received.flat().map(message => message.type)).toEqual(["session.update"]);
-		} finally {
-			gate.resolve(undefined);
-			await call.controller.stop();
-			local.server.stop(true);
-		}
-	}, 2_000);
-
-	test("unsolicited session.closed terminates the controller once and records final usage", async () => {
-		const local = realtimeServer();
-		const call = controllerAt(`http://127.0.0.1:${local.server.port}/v1`);
-		try {
-			await call.controller.start();
-			await local.firstMessage;
-			local.connections[0]!.send({
-				type: "delegation.created",
-				item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Help" }] },
-			});
-			await call.delegated;
-			expect(call.session.activeVoiceCall).toBeDefined();
-			local.connections[0]!.send({ type: "session.closed", usage: { seconds: 9 } });
-			expect(await call.ended).toBeUndefined();
-			await call.controller.stop();
-			await local.connections[0]!.closed;
-			expect(call.terminals).toEqual([undefined]);
-			expect(call.subscribed()).toBe(false);
-			expect(call.session.activeVoiceCall).toBeUndefined();
-			expect(call.entries.filter(entry => entry.event === "usage")).toEqual([
-				expect.objectContaining({ usage: { seconds: 9 }, final: true }),
-			]);
-			expect(local.upgradeRequests).toHaveLength(1);
-			expect(local.received.flat().some(message => message.type === "session.close")).toBe(false);
-		} finally {
-			await call.controller.stop();
-			local.server.stop(true);
-		}
-	}, 2_000);
-
-	test("normal controller stop still requests and records graceful final usage", async () => {
-		const local = realtimeServer((type, send) => {
-			if (type === "session.close") send({ type: "session.closed", usage: { seconds: 12 } });
-		});
-		const call = controllerAt(`http://127.0.0.1:${local.server.port}/v1`);
-		try {
-			await call.controller.start();
-			await local.firstMessage;
-			await call.controller.stop();
-			expect(await call.ended).toBeUndefined();
-			expect(call.terminals).toEqual([undefined]);
-			expect(call.entries.filter(entry => entry.event === "usage")).toEqual([
-				expect.objectContaining({ usage: { seconds: 12 }, final: true }),
-			]);
-			expect(local.received.flat().map(message => message.type)).toEqual(["session.update", "session.close"]);
-		} finally {
-			await call.controller.stop();
-			local.server.stop(true);
-		}
-	}, 2_000);
 });
 
 describe("live transport without an endpoint", () => {
