@@ -64,11 +64,13 @@ export type LiveClientMessage =
 			type: "delegation.context.append";
 			delegation_item_id: string;
 			channel?: LiveContextChannel;
+			done?: boolean;
 			content: LiveInputTextContent[];
 	  }
 	| {
 			type: "session.context.append";
 			channel?: LiveContextChannel;
+			done?: boolean;
 			content: LiveInputTextContent[];
 	  }
 	| { type: "session.state.update"; state: string }
@@ -313,20 +315,27 @@ export function buildDelegationContextAppend(
 	delegationItemId: string,
 	text: string,
 	channel?: LiveContextChannel,
+	done?: boolean,
 ): LiveClientMessage {
 	return {
 		type: "delegation.context.append",
 		delegation_item_id: delegationItemId,
 		...(channel === undefined ? {} : { channel }),
+		...(done === undefined ? {} : { done }),
 		content: [{ type: "input_text", text }],
 	};
 }
 
 /** Build context appended to the live session outside a delegation. */
-export function buildSessionContextAppend(text: string, channel?: LiveContextChannel): LiveClientMessage {
+export function buildSessionContextAppend(
+	text: string,
+	channel?: LiveContextChannel,
+	done?: boolean,
+): LiveClientMessage {
 	return {
 		type: "session.context.append",
 		...(channel === undefined ? {} : { channel }),
+		...(done === undefined ? {} : { done }),
 		content: [{ type: "input_text", text }],
 	};
 }

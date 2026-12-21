@@ -323,6 +323,10 @@ export class LiveTransport {
 	/** Voice id the session was opened with; unset leaves the account's selected voice. */
 	#voice: string | undefined;
 	#sideband: Bun.WebSocket | undefined;
+	#sidebandConfig: LiveSideband | undefined;
+	#sessionUpdate: string | undefined;
+	#recoveryPromise: Promise<void> | undefined;
+	readonly #sidebandAbort = new AbortController();
 	#state: Lifecycle = "idle";
 	#connectPromise: Promise<void> | undefined;
 	#closePromise: Promise<void> | undefined;
@@ -365,10 +369,10 @@ export class LiveTransport {
 
 	/** Establish the media peer, signal the call, and wait for the data channel or sideband. */
 	connect(): Promise<void> {
-		if (this.#state === "connected") return Promise.resolve();
-		if (this.#connectPromise) return this.#connectPromise;
 		if (this.#state === "closing" || this.#state === "closed")
 			return Promise.reject(new Error("Live transport is closed"));
+		if (this.#state === "connected") return this.#recoveryPromise ?? Promise.resolve();
+		if (this.#connectPromise) return this.#connectPromise;
 		if (this.#options.signal?.aborted) return Promise.reject(abortReason(this.#options.signal));
 		this.#state = "connecting";
 		const operation = this.#connect().catch(async error => {
@@ -403,16 +407,18 @@ export class LiveTransport {
 			this.#state = "connected";
 			return;
 		}
+		this.#sidebandConfig = signaling.sideband;
+		// Keep the original configuration for every sideband, without signaling another media call.
+		if (this.#options.endpoint) {
+			this.#sessionUpdate = JSON.stringify(
+				buildLiveSessionUpdate(this.#options.instructions, {
+					voice: this.#voice,
+					initialItems: this.#options.initialItems,
+				}),
+			);
+		}
 		await this.#connectSideband(signaling.sideband);
 		if (this.#state !== "connecting") throw abortReason(this.#options.signal);
-		// A custom endpoint got the bare SDP: the session configuration follows on the sideband.
-		if (this.#options.endpoint) {
-			const update = buildLiveSessionUpdate(this.#options.instructions, {
-				voice: this.#voice,
-				initialItems: this.#options.initialItems,
-			});
-			this.#sideband?.send(JSON.stringify(update));
-		}
 		this.#state = "connected";
 	}
 
@@ -629,16 +635,70 @@ export class LiveTransport {
 		let failure = new Error(`${this.#label} ${this.#channel} connection failed`);
 		for (let attempt = 0; attempt < SIDEBAND_CONNECT_ATTEMPTS; attempt++) {
 			this.#options.signal?.throwIfAborted();
+			this.#sidebandAbort.signal.throwIfAborted();
 			try {
 				await this.#openSideband(sideband);
+				this.#sidebandAbort.signal.throwIfAborted();
+				if (this.#sideband?.readyState !== WebSocket.OPEN) throw failure;
 				return;
 			} catch (cause) {
 				failure = toError(cause);
 				if (this.#options.signal?.aborted) throw abortReason(this.#options.signal);
-				if (attempt + 1 < SIDEBAND_CONNECT_ATTEMPTS) await Bun.sleep(200 * 2 ** attempt);
+				this.#sidebandAbort.signal.throwIfAborted();
+				if (attempt + 1 < SIDEBAND_CONNECT_ATTEMPTS) await this.#waitSidebandRetry(200 * 2 ** attempt);
 			}
 		}
 		throw failure;
+	}
+
+	#waitSidebandRetry(delay: number): Promise<void> {
+		const signal = this.#sidebandAbort.signal;
+		signal.throwIfAborted();
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		const onAbort = (): void => {
+			clearTimeout(timeout);
+			reject(signal.reason);
+		};
+		const timeout = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve();
+		}, delay);
+		signal.addEventListener("abort", onAbort, { once: true });
+		return promise;
+	}
+
+	/** One recovery owns all pending sends; the media peer remains connected. */
+	#recoverSideband(): Promise<void> {
+		if (this.#recoveryPromise) return this.#recoveryPromise;
+		const operation = Promise.resolve()
+			.then(() => this.#connectSideband(this.#sidebandConfig!))
+			.catch(error => {
+				if (!this.#sidebandAbort.signal.aborted) this.#reportFailure(toError(error).message);
+				void this.close();
+				throw error;
+			})
+			.finally(() => {
+				if (this.#recoveryPromise === operation) this.#recoveryPromise = undefined;
+			});
+		this.#recoveryPromise = operation;
+		// A disconnect with no pending send must not leave an unhandled rejection.
+		void operation.catch(() => {});
+		return operation;
+	}
+
+	#sidebandDisconnected(socket: Bun.WebSocket, message: string): void {
+		if (this.#sideband !== socket) return;
+		this.#sideband = undefined;
+		this.#finishUsageWait?.();
+		if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+			socket.close(1011, "disconnected");
+		}
+		if (this.#sidebandAbort.signal.aborted || this.#usage?.final) return;
+		if (this.#options.endpoint && this.#state === "connected") {
+			void this.#recoverSideband();
+		} else {
+			this.#reportFailure(message);
+		}
 	}
 
 	/**
@@ -646,6 +706,8 @@ export class LiveTransport {
 	 * once Cloud answers `session.created`, resolving with its SDP answer.
 	 */
 	async #openSideband(sideband: LiveSideband): Promise<string | undefined> {
+		const signal = this.#sidebandAbort.signal;
+		signal.throwIfAborted();
 		const options = {
 			headers: sideband.headers,
 			proxy: getProxyForUrl(sideband.proxyScope, new URL(sideband.url)),
@@ -661,7 +723,7 @@ export class LiveTransport {
 				clearTimeout(timeout);
 				timeout = undefined;
 			}
-			this.#options.signal?.removeEventListener("abort", onAbort);
+			signal.removeEventListener("abort", onAbort);
 		};
 		const rejectConnect = (error: Error): void => {
 			if (settled) return;
@@ -670,10 +732,18 @@ export class LiveTransport {
 			reject(error);
 		};
 		const onAbort = (): void => {
+			rejectConnect(toError(signal.reason));
 			socket.close(1000, "aborted");
-			rejectConnect(abortReason(this.#options.signal));
 		};
 		const connected = (answer: string | undefined): void => {
+			try {
+				signal.throwIfAborted();
+				if (this.#sessionUpdate !== undefined) socket.send(this.#sessionUpdate);
+			} catch (error) {
+				rejectConnect(toError(error));
+				socket.close(1011, "configuration failed");
+				return;
+			}
 			settled = true;
 			cleanup();
 			this.#sideband = socket;
@@ -691,6 +761,7 @@ export class LiveTransport {
 			}
 		};
 		socket.onmessage = event => {
+			if (settled && this.#sideband !== socket) return;
 			if (typeof event.data !== "string") {
 				if (settled) {
 					this.#reportFailure(`${label} returned an unexpected binary frame.`);
@@ -727,7 +798,7 @@ export class LiveTransport {
 				socket.close(1011, "connection failed");
 				return;
 			}
-			this.#reportFailure(`${label} failed${detail}`);
+			this.#sidebandDisconnected(socket, `${label} failed${detail}`);
 		};
 		socket.onclose = event => {
 			if (!settled) {
@@ -735,18 +806,13 @@ export class LiveTransport {
 				rejectConnect(new Error(`${label} closed before connecting (${event.code})${detail}`));
 				return;
 			}
-			if (this.#sideband !== socket) return;
-			this.#sideband = undefined;
-			this.#finishUsageWait?.();
-			if (this.#state === "connecting" || this.#state === "connected") {
-				const detail = event.reason ? `: ${event.reason}` : "";
-				this.#reportFailure(`${label} closed (${event.code})${detail}`);
-			}
+			const detail = event.reason ? `: ${event.reason}` : "";
+			this.#sidebandDisconnected(socket, `${label} closed (${event.code})${detail}`);
 		};
-		if (this.#options.signal?.aborted) {
+		if (signal.aborted) {
 			onAbort();
 		} else {
-			this.#options.signal?.addEventListener("abort", onAbort, { once: true });
+			signal.addEventListener("abort", onAbort, { once: true });
 			timeout = setTimeout(
 				() => {
 					socket.close(1000, "connect timeout");
@@ -804,10 +870,24 @@ export class LiveTransport {
 
 	#dispatchEvent(event: LiveServerEvent): void {
 		if (event.type === "session.usage.updated" || event.type === "session.closed") {
+			const notifyClosed =
+				event.type === "session.closed" &&
+				this.#options.endpoint &&
+				!this.#usage?.final &&
+				this.#state !== "closing" &&
+				this.#state !== "closed";
 			if (!this.#usage?.final) {
 				this.#usage = { usage: event.usage, final: event.type === "session.closed" };
 			}
-			if (event.type === "session.closed") this.#finishUsageWait?.();
+			if (event.type === "session.closed") {
+				this.#finishUsageWait?.();
+				if (this.#options.endpoint) void this.close();
+				if (notifyClosed) {
+					try {
+						this.#options.callbacks.onEvent(event);
+					} catch {}
+				}
+			}
 			return;
 		}
 		if (this.#state === "closing") {
@@ -843,14 +923,30 @@ export class LiveTransport {
 
 	/** Serialize one Frameless Bidi control message onto the call's sideband WebSocket. */
 	send(message: LiveClientMessage): Promise<void> {
-		const operation = this.#sendTail.then(() => {
-			if (this.#state !== "connected") throw new Error("Live transport is not connected");
-			const sideband = this.#sideband;
-			if (!sideband || sideband.readyState !== WebSocket.OPEN) {
-				throw new Error(`${this.#label} ${this.#channel} is not connected`);
+		const operation = this.#sendTail.then(async () => {
+			for (;;) {
+				if (this.#state !== "connected") throw new Error("Live transport is not connected");
+				this.#options.signal?.throwIfAborted();
+				if (this.#recoveryPromise) {
+					await this.#recoveryPromise;
+					continue;
+				}
+				const sideband = this.#sideband;
+				if (!sideband || sideband.readyState !== WebSocket.OPEN) {
+					if (!this.#options.endpoint) throw new Error(`${this.#label} ${this.#channel} is not connected`);
+					if (sideband) this.#sidebandDisconnected(sideband, "Sideband disconnected before sending");
+					await this.#recoverSideband();
+					continue;
+				}
+				// Stencil Cloud's dialect lacks some of omp's messages: those throw, failing the send.
+				try {
+					sideband.send(JSON.stringify(this.#adapter ? toPublicLiveMessage(message) : message));
+					return;
+				} catch (error) {
+					if (!this.#options.endpoint || sideband.readyState === WebSocket.OPEN) throw error;
+					this.#sidebandDisconnected(sideband, toError(error).message);
+				}
 			}
-			// Stencil Cloud's dialect lacks some of omp's messages: those throw, failing the send.
-			sideband.send(JSON.stringify(this.#adapter ? toPublicLiveMessage(message) : message));
 		});
 		this.#sendTail = operation.catch(() => {});
 		return operation;
@@ -867,6 +963,9 @@ export class LiveTransport {
 		if (this.#closePromise) return this.#closePromise;
 		const shouldRequestFinal = graceful && this.#state === "connected" && !this.#options.signal?.aborted;
 		this.#state = "closing";
+		this.#sidebandAbort.abort(
+			this.#options.signal?.aborted ? abortReason(this.#options.signal) : new Error("Live transport is closed"),
+		);
 		this.#closePromise = this.#close(shouldRequestFinal);
 		return this.#closePromise;
 	}

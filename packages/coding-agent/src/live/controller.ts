@@ -687,9 +687,11 @@ export class LiveSessionController {
 		this.#unlistenIdleStop = undefined;
 		this.#unsubscribeSession?.();
 		this.#unsubscribeSession = undefined;
-		await this.#sendChain;
 		const sendClose = !this.#transportAbort.signal.aborted && this.#providerAllowed();
-		let cleanupError = await this.#closeMedia(sendClose);
+		// Closing first cancels sideband recovery; pending sends must not hold stop open.
+		const closingMedia = this.#closeMedia(sendClose);
+		await this.#sendChain;
+		let cleanupError = await closingMedia;
 		this.#transportAbort.abort();
 
 		const error = this.#failure ?? cleanupError;
@@ -763,6 +765,9 @@ export class LiveSessionController {
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.
 				this.#refreshAudioPhase();
 				this.#pushLiveState();
+				break;
+			case "session.closed":
+				if (this.#endpoint) void this.stop();
 				break;
 			case "session.updated":
 			case "output_audio.delta":
@@ -1054,8 +1059,16 @@ export class LiveSessionController {
 		}
 		if (message.stopReason === "toolUse") {
 			logger.debug("Live delegation progress", { delegationId: pending.id, chars: text.length });
-			for (const chunk of chunkLiveContext(text)) {
-				this.#queueSend(buildDelegationContextAppend(pending.id, chunk, "commentary"));
+			const chunks = chunkLiveContext(text);
+			for (const [index, chunk] of chunks.entries()) {
+				this.#queueSend(
+					buildDelegationContextAppend(
+						pending.id,
+						chunk,
+						"commentary",
+						this.#endpoint ? index === chunks.length - 1 : undefined,
+					),
+				);
 			}
 			return;
 		}
@@ -1073,8 +1086,11 @@ export class LiveSessionController {
 		if (this.#deliveredAnswers.has(key)) return;
 		this.#deliveredAnswers.add(key);
 		const update = prompt.render(agentUpdateTemplate, { message: text });
-		for (const chunk of chunkLiveContext(update)) {
-			this.#queueSend(buildSessionContextAppend(chunk, "speakable"));
+		const chunks = chunkLiveContext(update);
+		for (const [index, chunk] of chunks.entries()) {
+			this.#queueSend(
+				buildSessionContextAppend(chunk, "speakable", this.#endpoint ? index === chunks.length - 1 : undefined),
+			);
 		}
 		logger.info("Live update delivered", { chars: text.length });
 	}
@@ -1113,8 +1129,16 @@ export class LiveSessionController {
 				this.#queueSend(buildResponseSpeak(text, delegationId));
 			} else {
 				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-				for (const chunk of chunkLiveContext(finalContext)) {
-					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+				const chunks = chunkLiveContext(finalContext);
+				for (const [index, chunk] of chunks.entries()) {
+					this.#queueSend(
+						buildDelegationContextAppend(
+							delegationId,
+							chunk,
+							undefined,
+							this.#endpoint ? index === chunks.length - 1 : undefined,
+						),
+					);
 				}
 			}
 			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
@@ -1207,7 +1231,9 @@ export class LiveSessionController {
 				this.#assertProviderAllowed();
 				await transport.send(message);
 			})
-			.catch(cause => this.#reportFailure(toError(cause)));
+			.catch(cause => {
+				if (!this.#stopped) this.#reportFailure(toError(cause));
+			});
 	}
 
 	/**
