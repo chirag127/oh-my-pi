@@ -62,7 +62,8 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const icon = phase === "working" && frames.length > 0 ? frames[frame % frames.length] : PHASE_ICONS[phase];
 	const status = `${icon} ${phase}`;
 	const edge = width - 2;
-	const basic = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
+	const focusHint = facts?.controls === undefined ? "" : facts.controls ? " · Tab type" : " · F6 controls";
+	const basic = ` ${status}${focusHint} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
 	const full = `${basic}· ${keyLabel(theme, "i")} mic · ${keyLabel(theme, "o")} speaker `;
 	const short = ` ${status} `;
 	const label = [full, basic, short].find(candidate => edge >= visibleWidth(candidate) + 1) ?? "";
@@ -74,5 +75,11 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 			`${border(`${box.bottomLeft}${box.horizontal}`)}${theme.fg(PHASE_COLORS[phase], truncate(label, edge - 1))}${border(`${box.horizontal.repeat(fill)}${corner}`)}`,
 		);
 	}
-	return { rows };
+	return {
+		rows,
+		hits:
+			facts?.controls === undefined
+				? undefined
+				: [{ row: 0, col: 0, width, height: rows.length, node, act: "focus" }],
+	};
 });

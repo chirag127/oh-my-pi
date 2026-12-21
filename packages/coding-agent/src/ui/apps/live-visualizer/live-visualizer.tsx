@@ -10,7 +10,7 @@
  * call's frame counter (the `omp.app.live` look); natively the host animates
  * the wave meter, so the frame ticks leave the tree unchanged.
  */
-import type { JSXNode, KeyEvent } from "@oh-my-pi/pi-tui";
+import type { Accessor, JSXNode, KeyEvent } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { formatTooltipKey } from "../../keys/hints";
 import { ActionButton, IconButton } from "../../overlays/panels/common";
@@ -33,6 +33,10 @@ export interface LiveVisualizerProps {
 	onPickDevice(kind: "input" | "output"): void;
 	/** Configured chords (`app.live.toggle`, Ctrl+L by default) that also end the call. */
 	readonly stopKeys?: readonly string[];
+	/** Docked calls can focus their controls explicitly and return to the composer. */
+	onFocus?(): void;
+	onReturn?(): void;
+	readonly focused?: Accessor<boolean>;
 }
 
 /** Terminal facts of the call card. */
@@ -40,12 +44,18 @@ export interface LiveCardTerm {
 	readonly phase: string;
 	readonly frame: number;
 	readonly energy: number;
+	readonly controls?: boolean;
 }
 
 export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 	const model = props.model;
 	const energy = () => callEnergy(model.phase(), model.level());
 	const onKey = (key: KeyEvent): boolean => {
+		if (key.kind === "release") return false;
+		if (props.onReturn && (key.id === "tab" || key.id === "f6")) {
+			props.onReturn();
+			return true;
+		}
 		if (key.id === "escape" || key.id === "ctrl+c" || props.stopKeys?.includes(key.id)) {
 			props.onStop();
 			return true;
@@ -61,7 +71,8 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 		return false;
 	};
 	const onAction = (act: string): void => {
-		if (act === "mute") props.onToggleMute();
+		if (act === "focus") props.onFocus?.();
+		else if (act === "mute") props.onToggleMute();
 		else if (act === "end") props.onStop();
 		else if (act === "mic") props.onPickDevice("input");
 		else if (act === "speaker") props.onPickDevice("output");
@@ -88,7 +99,15 @@ export function LiveVisualizer(props: LiveVisualizerProps): JSXNode {
 		<card
 			role="omp.app.live"
 			tone={() => PHASE_TONES[model.phase()]}
-			term={() => ({ phase: model.phase(), frame: model.frame(), energy: energy() }) satisfies LiveCardTerm}
+			term={() =>
+				({
+					phase: model.phase(),
+					frame: model.frame(),
+					energy: energy(),
+					controls: props.focused?.(),
+				}) satisfies LiveCardTerm
+			}
+			actions={props.onFocus ? { click: "focus" } : undefined}
 			onKey={onKey}
 			onAction={onAction}
 		>
